@@ -7,6 +7,8 @@ from datetime import datetime
 import requests
 from py3rijndael import RijndaelCbc, ZeroPadding
 
+from .error_texts import ERROR_TEXTS
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -430,7 +432,6 @@ class Connect:
         self._server_mode = server_mode
         self._fetchtime = None
         self._fad = None
-        self._error_text = {}
         self._session = requests.Session()
         self._session.headers.update(_DEFAULT_HEADERS)
         # Latest known values, either from the device or from a newer command.
@@ -452,7 +453,9 @@ class Connect:
 
     @property
     def error_text(self):
-        return self._error_text
+        if self._fad is None:
+            return {}
+        return ERROR_TEXTS.get(self._fad.error_state, {})
 
     def _login(self):
         r = self._session.post(
@@ -472,7 +475,6 @@ class Connect:
             entry = self._fetch_data()
         except Exception as error:
             self._fad = None
-            self._error_text = {}
             _LOGGER.error(f"fetch failed for SN {self._serial_no}: {error}")
             return
 
@@ -493,11 +495,6 @@ class Connect:
             # The cloud returns the same data until the device sends new data.
             self._apply_latest(fad)
         self._fad = fad
-
-        if self._fad.error_state not in (0, 22):
-            self._fetch_error()
-        else:
-            self._error_text = {}
 
     def _set_latest(self, comfort_level, operation_mode):
         self._comfort_level = comfort_level
@@ -525,22 +522,6 @@ class Connect:
         entries = r.json()
         return next((e for e in entries if e.get("type") == 1), None)
 
-    def _fetch_error(self):
-        r = self._session.get(
-            f"{_BASE_URL}/error.php",
-            params={"errId": self._fad.error_state},
-            timeout=_TIMEOUT,
-        )
-
-        if not r.ok:
-            return
-
-        err = r.json()
-        self._error_text = {
-            "en": err["en"]["long"],
-            "de": err["de"]["long"],
-        }
-
     def parse(self, encrypted_bytes, timestamp, version, version_fa100):
         """Decrypt and parse raw bytes pushed by the device (server mode)."""
         # Server mode always uses AES-128 regardless of firmware version
@@ -548,14 +529,6 @@ class Connect:
         self._update_latest(fad)
         self._fad = fad
         self._fetchtime = timestamp
-
-        if self._fad.error_state not in (0, 22):
-            try:
-                self._fetch_error()
-            except Exception:
-                pass
-        else:
-            self._error_text = {}
 
         return self._fad
 
