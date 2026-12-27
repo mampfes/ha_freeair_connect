@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import logging
+import threading
 from datetime import datetime, timedelta
 
 import voluptuous as vol
@@ -10,9 +11,10 @@ from homeassistant.const import (ATTR_CONFIGURATION_URL, ATTR_HW_VERSION,
                                  ATTR_IDENTIFIERS, ATTR_MANUFACTURER,
                                  ATTR_MODEL, ATTR_NAME, ATTR_SW_VERSION)
 from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.dispatcher import dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import (async_call_later,
+                                         async_track_time_interval)
 
 from .const import (CONF_LOCAL_SERVER_PORT, CONF_PASSWORD, CONF_SERIAL_NO,
                     CONF_SERVER_MODE, DEFAULT_LOCAL_SERVER_PORT, DOMAIN,
@@ -144,6 +146,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass, shell._fetch_callback, timedelta(minutes=10)
             )
         )
+        entry.async_on_unload(shell.cancel_refresh)
 
     hass.data.setdefault(DOMAIN, {})[serial_no] = shell
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -187,13 +190,17 @@ class FreeAirConnectShell:
         self._serial_no = serial_no
         self._server_mode = server_mode
         self._fac = Connect(serial_no=serial_no, password=password, server_mode=server_mode)
+        # Keep a running request from overwriting a command with older data.
+        self._lock = threading.Lock()
+        self._cancel_refresh = None
 
     @callback
     def _fetch_callback(self, *_):
         self._hass.add_job(self._fetch)
 
     def _fetch(self):
-        self._fac.fetch()
+        with self._lock:
+            self._fac.fetch()
         dispatcher_send(self._hass, UPDATE_SENSORS_SIGNAL)
 
     def parse(self, encrypted_bytes, timestamp, version, version_fa100):
@@ -208,12 +215,41 @@ class FreeAirConnectShell:
         return self._fac._operation_mode
 
     async def set_comfort_level(self, value):
-        l = lambda: self._fac.set_comfort_level(value)
-        await self._hass.async_add_executor_job(l)
+        await self._send_command(self._fac.set_comfort_level, value)
 
     async def set_operation_mode(self, value):
-        l = lambda: self._fac.set_operation_mode(value)
-        await self._hass.async_add_executor_job(l)
+        await self._send_command(self._fac.set_operation_mode, value)
+
+    async def _send_command(self, set_value, value):
+        def send():
+            with self._lock:
+                if not self._server_mode:
+                    # The other value may have been changed at the device.
+                    self._fac.fetch()
+                set_value(value)
+
+        try:
+            await self._hass.async_add_executor_job(send)
+        except Exception as error:
+            raise HomeAssistantError(
+                f"Failed to send command to device {self._serial_no}: {error}"
+            ) from error
+
+        dispatcher_send(self._hass, UPDATE_SENSORS_SIGNAL)
+        if not self._server_mode:
+            self.cancel_refresh()
+            self._cancel_refresh = async_call_later(self._hass, 60, self._refresh)
+
+    @callback
+    def _refresh(self, _now):
+        self._cancel_refresh = None
+        self._fetch_callback()
+
+    @callback
+    def cancel_refresh(self):
+        if self._cancel_refresh:
+            self._cancel_refresh()
+            self._cancel_refresh = None
 
     @property
     def serial_no(self):

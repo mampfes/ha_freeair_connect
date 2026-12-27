@@ -1,6 +1,7 @@
 import base64
 import binascii
 import logging
+import time
 from datetime import datetime
 
 import requests
@@ -31,6 +32,9 @@ _OperationModeMap = {
     6: "test",
     7: "manufacturer",
 }
+
+# The device returns to comfort mode by itself after this time (seconds).
+_OPERATION_MODE_DURATION = {2: 90 * 60, 3: 30 * 60, 4: 180 * 60}
 
 _ControlAutoMap = {
     0: "min_ventilation",
@@ -429,8 +433,10 @@ class Connect:
         self._error_text = {}
         self._session = requests.Session()
         self._session.headers.update(_DEFAULT_HEADERS)
+        # Latest known values, either from the device or from a newer command.
         self._comfort_level = None
         self._operation_mode = None
+        self._operation_mode_since = None
 
     @property
     def fetchtime(self):
@@ -476,13 +482,35 @@ class Connect:
         version = entry["versionCC3200"]
         version_fa100 = entry["versionMain"]
 
-        self._fad = self._parse(encrypted_data, timestamp, version, version_fa100)
-        self._fetchtime = timestamp
+        fad = self._parse(encrypted_data, timestamp, version, version_fa100)
+        if timestamp != self._fetchtime:
+            self._set_latest(fad.comfort_level, fad.operation_mode)
+            self._fetchtime = timestamp
+        else:
+            # The cloud returns the same data until the device sends new data.
+            self._apply_latest(fad)
+        self._fad = fad
 
         if self._fad.error_state not in (0, 22):
             self._fetch_error()
         else:
             self._error_text = {}
+
+    def _set_latest(self, comfort_level, operation_mode):
+        self._comfort_level = comfort_level
+        self._operation_mode = operation_mode
+        self._operation_mode_since = time.monotonic()
+
+    def _apply_latest(self, fad):
+        """Replace outdated values by the latest known ones."""
+        duration = _OPERATION_MODE_DURATION.get(self._operation_mode)
+        if duration and time.monotonic() - self._operation_mode_since >= duration:
+            self._operation_mode = 1
+
+        if fad.comfort_level != self._comfort_level:
+            fad.set_comfort_level(self._comfort_level)
+        if fad.operation_mode != self._operation_mode:
+            fad.set_operation_mode(self._operation_mode)
 
     def _fetch_data(self):
         r = self._session.get(
@@ -565,20 +593,18 @@ class Connect:
 
     def set_comfort_level(self, value):
         assert value >= 1 and value <= 5
-        self.set_cl_and_om(value, self._operation_mode or self._fad.operation_mode)
+        self.set_cl_and_om(value, self._operation_mode)
 
     def set_operation_mode(self, value):
         assert value >= 1 and value <= 4
-        self.set_cl_and_om(self._comfort_level or self._fad.comfort_level, value)
+        self.set_cl_and_om(self._comfort_level, value)
 
     def set_cl_and_om(self, comfort_level, operation_mode):
-        if operation_mode == 0:
+        if comfort_level is None or operation_mode is None:
+            # A command always contains both values.
+            raise Exception("No data received from the device yet")
+        if operation_mode not in (1, 2, 3, 4):
             operation_mode = 1
-        self._comfort_level = comfort_level
-        self._operation_mode = operation_mode
-        if self._fad:
-            self._fad.set_comfort_level(comfort_level)
-            self._fad.set_operation_mode(operation_mode)
         if not self._server_mode:
             data = {
                 "serialnumber": self._serial_no,
@@ -589,3 +615,7 @@ class Connect:
                 f"{_BASE_URL}/button.php", data=data, timeout=_TIMEOUT
             )
             r.raise_for_status()
+        self._set_latest(comfort_level, operation_mode)
+        if self._fad:
+            self._fad.set_comfort_level(comfort_level)
+            self._fad.set_operation_mode(operation_mode)
