@@ -40,7 +40,7 @@ class BluHomeConnectServer:
     async def blu_home_index(self, request):
         shell, version = self._parse_s_value(request)
         if not shell:
-            return web.Response()
+            return web.Response(text="OK")
         try:
             # Device uses ';' as base64 padding instead of '='
             b_value = request.rel_url.query["b"].replace(";", "=")
@@ -50,17 +50,15 @@ class BluHomeConnectServer:
         if len(encrypted_data) < 48 or len(encrypted_data) % 16:
             raise web.HTTPBadRequest()
         shell.parse(encrypted_data, datetime.now(), version, version)
-        return web.Response()
+        return web.Response(text="OK")
 
     async def blu_home_control(self, request):
         shell, _ = self._parse_s_value(request)
-        comfort_level = 5
-        operation_mode = 1
-        if shell:
-            comfort_level = shell.comfort_level() or comfort_level
-            operation_mode = shell.operation_mode() or operation_mode
-        response = f"heart__beat11{comfort_level}{operation_mode}\n"
-        return web.Response(text=response)
+        command = shell.take_command() if shell else None
+        if not command:
+            return web.Response(text="OK")
+        comfort_level, operation_mode = command
+        return web.Response(text=f"heart__beat11{comfort_level}{operation_mode}\n")
 
     def _parse_s_value(self, request):
         """Return the shell of the device (None if unknown) and its version."""
@@ -208,11 +206,8 @@ class FreeAirConnectShell:
         dispatcher_send(self._hass, UPDATE_SENSORS_SIGNAL)
         return data
 
-    def comfort_level(self):
-        return self._fac._comfort_level
-
-    def operation_mode(self):
-        return self._fac._operation_mode
+    def take_command(self):
+        return self._fac.take_command()
 
     async def set_comfort_level(self, value):
         await self._send_command(self._fac.set_comfort_level, value)
@@ -221,15 +216,17 @@ class FreeAirConnectShell:
         await self._send_command(self._fac.set_operation_mode, value)
 
     async def _send_command(self, set_value, value):
-        def send():
+        def send_to_cloud():
             with self._lock:
-                if not self._server_mode:
-                    # The other value may have been changed at the device.
-                    self._fac.fetch()
+                # The other value may have been changed at the device.
+                self._fac.fetch()
                 set_value(value)
 
         try:
-            await self._hass.async_add_executor_job(send)
+            if self._server_mode:
+                set_value(value)
+            else:
+                await self._hass.async_add_executor_job(send_to_cloud)
         except Exception as error:
             raise HomeAssistantError(
                 f"Failed to send command to device {self._serial_no}: {error}"

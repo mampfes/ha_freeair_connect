@@ -437,6 +437,9 @@ class Connect:
         self._comfort_level = None
         self._operation_mode = None
         self._operation_mode_since = None
+        # Server mode: a command waits until the device asks for it.
+        self._command_pending = False
+        self._packets_until_confirmation = 0
 
     @property
     def fetchtime(self):
@@ -541,7 +544,9 @@ class Connect:
     def parse(self, encrypted_bytes, timestamp, version, version_fa100):
         """Decrypt and parse raw bytes pushed by the device (server mode)."""
         # Server mode always uses AES-128 regardless of firmware version
-        self._fad = self._decrypt_aes128(encrypted_bytes, timestamp, version, version_fa100)
+        fad = self._decrypt_aes128(encrypted_bytes, timestamp, version, version_fa100)
+        self._update_latest(fad)
+        self._fad = fad
         self._fetchtime = timestamp
 
         if self._fad.error_state not in (0, 22):
@@ -552,15 +557,38 @@ class Connect:
         else:
             self._error_text = {}
 
-        if self._comfort_level is None:
-            self._comfort_level = self._fad.comfort_level
-        self._fad.set_comfort_level(self._comfort_level)
-
-        if self._operation_mode is None:
-            self._operation_mode = self._fad.operation_mode
-        self._fad.set_operation_mode(self._operation_mode)
-
         return self._fad
+
+    def _update_latest(self, fad):
+        """Take over the values of the device unless a command is on its way."""
+        if self._command_pending:
+            self._apply_latest(fad)
+            return
+
+        if self._packets_until_confirmation:
+            command = (self._comfort_level, self._operation_mode)
+            if (fad.comfort_level, fad.operation_mode or 1) != command:
+                self._packets_until_confirmation -= 1
+                if self._packets_until_confirmation:
+                    self._apply_latest(fad)
+                    return
+                _LOGGER.warning(
+                    f"Device {self._serial_no} did not confirm the last command"
+                )
+            self._packets_until_confirmation = 0
+
+        self._set_latest(fad.comfort_level, fad.operation_mode)
+
+    def take_command(self):
+        """Return level and mode once after a change, otherwise None (server mode).
+
+        Some devices beep with every command they receive, even without a change.
+        """
+        if not self._command_pending:
+            return None
+        self._command_pending = False
+        self._packets_until_confirmation = 2
+        return self._comfort_level, self._operation_mode
 
     def _parse(self, encrypted_data, timestamp, version, version_fa100):
         return self._decrypt(base64.b64decode(encrypted_data), timestamp, version, version_fa100)
@@ -600,12 +628,14 @@ class Connect:
         self.set_cl_and_om(self._comfort_level, value)
 
     def set_cl_and_om(self, comfort_level, operation_mode):
-        if comfort_level is None or operation_mode is None:
+        if comfort_level not in (1, 2, 3, 4, 5) or operation_mode is None:
             # A command always contains both values.
-            raise Exception("No data received from the device yet")
+            raise Exception("No valid data received from the device yet")
         if operation_mode not in (1, 2, 3, 4):
             operation_mode = 1
-        if not self._server_mode:
+        if self._server_mode:
+            self._command_pending = True
+        else:
             data = {
                 "serialnumber": self._serial_no,
                 "CL": comfort_level,
