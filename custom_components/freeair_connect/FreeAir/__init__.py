@@ -412,6 +412,8 @@ class Data:
 
 _BASE_URL = "https://freeair-connect.de/api"
 
+_TIMEOUT = 30  # seconds
+
 _DEFAULT_HEADERS = {
     "Accept-Encoding": "gzip, deflate",
 }
@@ -447,6 +449,7 @@ class Connect:
         r = self._session.post(
             f"{_BASE_URL}/login.php",
             data={"serialnumber": self._serial_no, "serial_password": self._password},
+            timeout=_TIMEOUT,
         )
         r.raise_for_status()
         response = r.json()
@@ -485,6 +488,7 @@ class Connect:
         r = self._session.get(
             f"{_BASE_URL}/values.php",
             params={"serialnumber": self._serial_no},
+            timeout=_TIMEOUT,
         )
         r.raise_for_status()
         entries = r.json()
@@ -494,6 +498,7 @@ class Connect:
         r = self._session.get(
             f"{_BASE_URL}/error.php",
             params={"errId": self._fad.error_state},
+            timeout=_TIMEOUT,
         )
 
         if not r.ok:
@@ -580,5 +585,7 @@ class Connect:
                 "CL": comfort_level,
                 "OM": operation_mode,
             }
-            r = self._session.post(f"{_BASE_URL}/button.php", data=data)
+            r = self._session.post(
+                f"{_BASE_URL}/button.php", data=data, timeout=_TIMEOUT
+            )
             r.raise_for_status()

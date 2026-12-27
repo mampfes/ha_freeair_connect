@@ -112,6 +112,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.data[f"{DOMAIN}_server_started"] = True
     else:
         await hass.async_add_executor_job(shell._fac.fetch)
+        entry.async_on_unload(
+            async_track_time_interval(
+                hass, shell._fetch_callback, timedelta(minutes=10)
+            )
+        )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -154,11 +159,6 @@ class FreeAirConnectShell:
         self._serial_no = serial_no
         self._server_mode = server_mode
         self._fac = Connect(serial_no=serial_no, password=password, server_mode=server_mode)
-
-        if not server_mode:
-            self._fetch_callback_listener = async_track_time_interval(
-                self._hass, self._fetch_callback, timedelta(minutes=10)
-            )
 
     @callback
     def _fetch_callback(self, *_):
