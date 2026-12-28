@@ -1,10 +1,13 @@
 import base64
 import binascii
 import logging
+import time
 from datetime import datetime
 
 import requests
 from py3rijndael import RijndaelCbc, ZeroPadding
+
+from .error_texts import ERROR_TEXTS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +34,9 @@ _OperationModeMap = {
     6: "test",
     7: "manufacturer",
 }
+
+# The device returns to comfort mode by itself after this time (seconds).
+_OPERATION_MODE_DURATION = {2: 90 * 60, 3: 30 * 60, 4: 180 * 60}
 
 _ControlAutoMap = {
     0: "min_ventilation",
@@ -412,6 +418,8 @@ class Data:
 
 _BASE_URL = "https://freeair-connect.de/api"
 
+_TIMEOUT = 30  # seconds
+
 _DEFAULT_HEADERS = {
     "Accept-Encoding": "gzip, deflate",
 }
@@ -424,11 +432,15 @@ class Connect:
         self._server_mode = server_mode
         self._fetchtime = None
         self._fad = None
-        self._error_text = {}
         self._session = requests.Session()
         self._session.headers.update(_DEFAULT_HEADERS)
+        # Latest known values, either from the device or from a newer command.
         self._comfort_level = None
         self._operation_mode = None
+        self._operation_mode_since = None
+        # Server mode: a command waits until the device asks for it.
+        self._command_pending = False
+        self._packets_until_confirmation = 0
 
     @property
     def fetchtime(self):
@@ -441,12 +453,15 @@ class Connect:
 
     @property
     def error_text(self):
-        return self._error_text
+        if self._fad is None:
+            return {}
+        return ERROR_TEXTS.get(self._fad.error_state, {})
 
     def _login(self):
         r = self._session.post(
             f"{_BASE_URL}/login.php",
             data={"serialnumber": self._serial_no, "serial_password": self._password},
+            timeout=_TIMEOUT,
         )
         r.raise_for_status()
         response = r.json()
@@ -460,7 +475,6 @@ class Connect:
             entry = self._fetch_data()
         except Exception as error:
             self._fad = None
-            self._error_text = {}
             _LOGGER.error(f"fetch failed for SN {self._serial_no}: {error}")
             return
 
@@ -473,61 +487,81 @@ class Connect:
         version = entry["versionCC3200"]
         version_fa100 = entry["versionMain"]
 
-        self._fad = self._parse(encrypted_data, timestamp, version, version_fa100)
-        self._fetchtime = timestamp
-
-        if self._fad.error_state not in (0, 22):
-            self._fetch_error()
+        fad = self._parse(encrypted_data, timestamp, version, version_fa100)
+        if timestamp != self._fetchtime:
+            self._set_latest(fad.comfort_level, fad.operation_mode)
+            self._fetchtime = timestamp
         else:
-            self._error_text = {}
+            # The cloud returns the same data until the device sends new data.
+            self._apply_latest(fad)
+        self._fad = fad
+
+    def _set_latest(self, comfort_level, operation_mode):
+        self._comfort_level = comfort_level
+        self._operation_mode = operation_mode
+        self._operation_mode_since = time.monotonic()
+
+    def _apply_latest(self, fad):
+        """Replace outdated values by the latest known ones."""
+        duration = _OPERATION_MODE_DURATION.get(self._operation_mode)
+        if duration and time.monotonic() - self._operation_mode_since >= duration:
+            self._operation_mode = 1
+
+        if fad.comfort_level != self._comfort_level:
+            fad.set_comfort_level(self._comfort_level)
+        if fad.operation_mode != self._operation_mode:
+            fad.set_operation_mode(self._operation_mode)
 
     def _fetch_data(self):
         r = self._session.get(
             f"{_BASE_URL}/values.php",
             params={"serialnumber": self._serial_no},
+            timeout=_TIMEOUT,
         )
         r.raise_for_status()
         entries = r.json()
         return next((e for e in entries if e.get("type") == 1), None)
 
-    def _fetch_error(self):
-        r = self._session.get(
-            f"{_BASE_URL}/error.php",
-            params={"errId": self._fad.error_state},
-        )
-
-        if not r.ok:
-            return
-
-        err = r.json()
-        self._error_text = {
-            "en": err["en"]["long"],
-            "de": err["de"]["long"],
-        }
-
     def parse(self, encrypted_bytes, timestamp, version, version_fa100):
         """Decrypt and parse raw bytes pushed by the device (server mode)."""
         # Server mode always uses AES-128 regardless of firmware version
-        self._fad = self._decrypt_aes128(encrypted_bytes, timestamp, version, version_fa100)
+        fad = self._decrypt_aes128(encrypted_bytes, timestamp, version, version_fa100)
+        self._update_latest(fad)
+        self._fad = fad
         self._fetchtime = timestamp
 
-        if self._fad.error_state not in (0, 22):
-            try:
-                self._fetch_error()
-            except Exception:
-                pass
-        else:
-            self._error_text = {}
-
-        if self._comfort_level is None:
-            self._comfort_level = self._fad.comfort_level
-        self._fad.set_comfort_level(self._comfort_level)
-
-        if self._operation_mode is None:
-            self._operation_mode = self._fad.operation_mode
-        self._fad.set_operation_mode(self._operation_mode)
-
         return self._fad
+
+    def _update_latest(self, fad):
+        """Take over the values of the device unless a command is on its way."""
+        if self._command_pending:
+            self._apply_latest(fad)
+            return
+
+        if self._packets_until_confirmation:
+            command = (self._comfort_level, self._operation_mode)
+            if (fad.comfort_level, fad.operation_mode or 1) != command:
+                self._packets_until_confirmation -= 1
+                if self._packets_until_confirmation:
+                    self._apply_latest(fad)
+                    return
+                _LOGGER.warning(
+                    f"Device {self._serial_no} did not confirm the last command"
+                )
+            self._packets_until_confirmation = 0
+
+        self._set_latest(fad.comfort_level, fad.operation_mode)
+
+    def take_command(self):
+        """Return level and mode once after a change, otherwise None (server mode).
+
+        Some devices beep with every command they receive, even without a change.
+        """
+        if not self._command_pending:
+            return None
+        self._command_pending = False
+        self._packets_until_confirmation = 2
+        return self._comfort_level, self._operation_mode
 
     def _parse(self, encrypted_data, timestamp, version, version_fa100):
         return self._decrypt(base64.b64decode(encrypted_data), timestamp, version, version_fa100)
@@ -560,25 +594,31 @@ class Connect:
 
     def set_comfort_level(self, value):
         assert value >= 1 and value <= 5
-        self.set_cl_and_om(value, self._operation_mode or self._fad.operation_mode)
+        self.set_cl_and_om(value, self._operation_mode)
 
     def set_operation_mode(self, value):
         assert value >= 1 and value <= 4
-        self.set_cl_and_om(self._comfort_level or self._fad.comfort_level, value)
+        self.set_cl_and_om(self._comfort_level, value)
 
     def set_cl_and_om(self, comfort_level, operation_mode):
-        if operation_mode == 0:
+        if comfort_level not in (1, 2, 3, 4, 5) or operation_mode is None:
+            # A command always contains both values.
+            raise Exception("No valid data received from the device yet")
+        if operation_mode not in (1, 2, 3, 4):
             operation_mode = 1
-        self._comfort_level = comfort_level
-        self._operation_mode = operation_mode
-        if self._fad:
-            self._fad.set_comfort_level(comfort_level)
-            self._fad.set_operation_mode(operation_mode)
-        if not self._server_mode:
+        if self._server_mode:
+            self._command_pending = True
+        else:
             data = {
                 "serialnumber": self._serial_no,
                 "CL": comfort_level,
                 "OM": operation_mode,
             }
-            r = self._session.post(f"{_BASE_URL}/button.php", data=data)
+            r = self._session.post(
+                f"{_BASE_URL}/button.php", data=data, timeout=_TIMEOUT
+            )
             r.raise_for_status()
+        self._set_latest(comfort_level, operation_mode)
+        if self._fad:
+            self._fad.set_comfort_level(comfort_level)
+            self._fad.set_operation_mode(operation_mode)
